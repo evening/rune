@@ -13,7 +13,9 @@ pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, s
     l.apply_cursor_core(rt, focused);
     #[cfg(target_os = "macos")]
     {
-        crate::platform::macos::drop::set_feedback(&l.window, rt.drop_feedback());
+        if rt.drop_feedback_ready() {
+            crate::platform::macos::drop::set_feedback(&l.window, rt.drop_feedback(), rt.drop_feedback_rect());
+        }
         if rt.zoom() == 1.0 {
             l.native.help.sync(&l.window, rt.help_regions());
         } else {

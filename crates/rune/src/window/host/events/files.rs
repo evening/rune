@@ -56,6 +56,8 @@ impl Host {
             }
             steps
         };
+        #[cfg(target_os = "macos")]
+        let had_native = !native.is_empty();
         let steps: Vec<_> = native.into_iter().chain(std::mem::take(&mut f.steps)).collect();
         let mut queued = f.dispatch_steps(
             rt,
@@ -80,7 +82,13 @@ impl Host {
             queued = rt.drag_files_to(Some(at));
             if queued { crate::input::time::record_last(now); }
         }
-        if !queued { return; }
+        if !queued {
+            #[cfg(target_os = "macos")]
+            if had_native && rt.drop_feedback_ready() {
+                crate::platform::macos::drop::set_feedback(&l.window, rt.drop_feedback(), rt.drop_feedback_rect());
+            }
+            return;
+        }
         let covered = self.life.covered() || l.minimized();
         let _ = l;
         self.note_input_now();

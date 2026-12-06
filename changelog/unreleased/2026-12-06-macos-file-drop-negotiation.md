@@ -1,0 +1,1 @@
+- macOS file drops preserve source Copy/Move/Link capabilities and modifier keys, report the hovered destination's chosen operation back to AppKit, and refuse drops until the destination has accepted them. File promises and image exports remain copy-only.
