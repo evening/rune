@@ -322,14 +322,6 @@ fn url_stems() {
 }
 
 #[test]
-fn the_operation_follows_the_source() {
-    assert_eq!(operation(1 | 2 | 16), 1);
-    assert_eq!(operation(4), 4);
-    assert_eq!(operation(0), 0);
-    assert_eq!(operation(2), 0);
-}
-
-#[test]
 fn moves_coalesce_and_steps_track_the_drag() {
     let key = 0xd0d0;
     let _guard = register(key);
@@ -427,7 +419,7 @@ fn plain_text_pasteboard_extracts_utf8_and_plain_text_and_tracks_over_text() {
         allowed: crate::DragOperations::COPY,
         operation: None,
     });
-    assert_eq!(drag_state(key), (true, true, None));
+    assert_eq!(drag_state(key), (true, true));
     push(key, FileStep::DropTextWith {
         text: "hello mac".into(),
         at: (10.0, 20.0),
@@ -435,6 +427,6 @@ fn plain_text_pasteboard_extracts_utf8_and_plain_text_and_tracks_over_text() {
         allowed: crate::DragOperations::COPY,
         operation: Some(crate::DragOperation::Copy),
     });
-    assert_eq!(drag_state(key), (false, false, None));
+    assert_eq!(drag_state(key), (false, false));
     drop(guard);
 }

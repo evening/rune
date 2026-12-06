@@ -9,32 +9,45 @@ unsafe fn update(this: &AnyObject, info: &AnyObject) -> usize {
         unsafe {
             let key = key(this);
             let mask: usize = msg_send![info, draggingSourceOperationMask];
-            let op = operation(mask);
+            let flags: usize = msg_send![class!(NSEvent), modifierFlags];
+            let (is_over, _) = drag_state(key);
+            let pb = (!is_over).then(|| pasteboard(info));
+            let items = pb.as_ref().map(|pb| items(pb)).unwrap_or_default();
+            let files_only = if is_over {
+                DESTS.with(|d| d.borrow().get(&key).is_some_and(|dest| dest.files_only))
+            } else { !items.is_empty() && items.iter().all(|(_, item)| matches!(item, Item::File(_))) };
             let at = location(view(this), info);
-            let (is_over, is_text, text_accepted) = drag_state(key);
-            if op == 0 {
-                if is_over { push(key, FileStep::Leave); }
+            let (allowed, mods, op) = DESTS.with(|d| {
+                let mut d = d.borrow_mut();
+                let Some(dest) = d.get_mut(&key) else { return (crate::DragOperations::NONE, crate::Mods::default(), 0) };
+                dest.files_only = files_only;
+                dest.negotiation.update(mask, flags, files_only, at);
+                let (allowed, mods) = dest.negotiation.input();
+                (allowed, mods, dest.negotiation.native())
+            });
+            if allowed.is_empty() {
+                push(key, FileStep::Leave);
                 return 0;
             }
             if is_over {
-                push(key, FileStep::Move(at));
-                return if is_text && text_accepted == Some(false) { 0 } else { op };
-            }
-            let pb = pasteboard(info);
-            let paths: Vec<PathBuf> = items(&pb).iter().map(|(_, item)| item.hover_path()).collect();
-            if !paths.is_empty() {
-                push(key, FileStep::Enter(paths, Some(at)));
+                push(key, FileStep::MoveWith { at, mods, allowed, operation: None });
                 return op;
             }
-            if has_text_item(&pb) {
+            let paths: Vec<PathBuf> = items.iter().map(|(_, item)| item.hover_path()).collect();
+            if !paths.is_empty() {
+                push(key, FileStep::EnterWith { paths, at, mods, allowed, operation: None });
+                return op;
+            }
+            if pb.as_ref().is_some_and(|pb| has_text_item(pb)) {
                 push(key, FileStep::EnterTextWith {
                     at,
-                    mods: crate::Mods::default(),
-                    allowed: crate::DragOperations::COPY,
+                    mods,
+                    allowed,
                     operation: None,
                 });
                 return op;
             }
+            push(key, FileStep::Leave);
             0
         }
     })
@@ -54,11 +67,18 @@ pub(super) unsafe extern "C" fn exited(this: &AnyObject, _: Sel, _info: *mut Any
     contained((), || if over(key(this)) { push(key(this), FileStep::Leave); });
 }
 
-pub(super) unsafe extern "C" fn prepare(this: &AnyObject, _: Sel, _info: &AnyObject) -> Bool {
-    contained(Bool::NO, || {
-        let (is_over, is_text, text_accepted) = drag_state(key(this));
-        Bool::new(is_over && !(is_text && text_accepted == Some(false)))
-    })
+unsafe fn accepted(this: &AnyObject, info: &AnyObject) -> Option<(crate::DragOperations, crate::Mods, crate::DragOperation)> {
+    // SAFETY: AppKit invokes these callbacks with live NSView/NSDraggingInfo objects.
+    unsafe {
+        let at = location(view(this), info);
+        let mask: usize = msg_send![info, draggingSourceOperationMask];
+        let flags: usize = msg_send![class!(NSEvent), modifierFlags];
+        DESTS.with(|d| d.borrow().get(&key(this)).and_then(|dest| dest.negotiation.accept(at, mask, flags)))
+    }
+}
+pub(super) unsafe extern "C" fn prepare(this: &AnyObject, _: Sel, info: &AnyObject) -> Bool {
+    // SAFETY: AppKit's live destination callback on the main thread.
+    contained(Bool::NO, || Bool::new(unsafe { accepted(this, info) }.is_some()))
 }
 
 /// The drop: files at once, image data copied synchronously from the live pasteboard and written
@@ -76,6 +96,7 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
         // SAFETY: AppKit invokes `-performDragOperation:` on the main thread with this subclassed
         // `NSView` and a live `NSDraggingInfo`.
         unsafe {
+            let Some((allowed, mods, operation)) = accepted(this, info) else { push(key, FileStep::Leave); return Bool::NO; };
             let at = location(view(this), info);
             let pb = pasteboard(info);
             let items = items(&pb);
@@ -118,20 +139,20 @@ unsafe fn perform_drop(this: &AnyObject, info: &AnyObject) -> Bool {
             }
             let paths = plain_file_paths(&entries);
             if paths.is_empty() {
-                if drag_state(key).2 != Some(false) && let Some(text) = text_from_pasteboard(&pb) {
+                if let Some(text) = text_from_pasteboard(&pb) {
                     push(key, FileStep::DropTextWith {
                         text,
                         at,
-                        mods: crate::Mods::default(),
-                        allowed: crate::DragOperations::COPY,
-                        operation: Some(crate::DragOperation::Copy),
+                        mods,
+                        allowed,
+                        operation: Some(operation),
                     });
                     return Bool::YES;
                 }
                 push(key, FileStep::Leave);
                 return Bool::NO;
             }
-            push(key, FileStep::Drop(paths, Some(at)));
+            push(key, FileStep::DropWith { paths, at, mods, allowed, operation: Some(operation) });
             Bool::YES
         }
     })

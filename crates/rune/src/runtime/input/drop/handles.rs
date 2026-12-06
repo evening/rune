@@ -308,3 +308,70 @@ impl RuntimeCore {
         ran
     }
 }
+
+#[cfg(target_os = "macos")]
+impl RuntimeCore {
+    pub(crate) fn drop_feedback_ready(&self) -> bool {
+        !self.files_held()
+            && !self.frame.queue.iter().any(|action| matches!(action, Action::Files(_)))
+            && self.pointer.file_drag.over.as_ref().is_none_or(|over| over.feedback.is_some())
+    }
+
+    /// A conservative unoccluded part of the evaluated target in window points.
+    /// This lets AppKit tolerate release jitter without reusing another target's answer.
+    pub(crate) fn drop_feedback_rect(&self) -> Option<[f32; 4]> {
+        let over = self.pointer.file_drag.over.as_ref()?;
+        let point = over.at?;
+        let ((path, _), _) = self.pointer.file_drag.hovered.as_ref()?;
+        let index = self.live_index(path)?;
+        if self.turn_of(index).is_some() { return None; }
+        let id = self.tree.nodes[index].id;
+        let hits = self.hit.drop_hits();
+        let (after, mut rect, seq) = hits.iter().enumerate().rev()
+            .find(|(_, (node, rect, _))| *node == id && contains(*rect, point))
+            .map(|(n, (_, rect, seq))| (n + 1, *rect, *seq))
+            .unwrap_or((0, self.drawn_edges(index), 0));
+        rect[0] = rect[0].max(0.); rect[1] = rect[1].max(0.);
+        rect[2] = rect[2].min(self.viewport.0); rect[3] = rect[3].min(self.viewport.1);
+        if let Some(modal) = self.modal_at_point(point.0, point.1).or_else(|| self.window_modal()) {
+            let m = self.drawn_edges(modal);
+            rect = [rect[0].max(m[0]), rect[1].max(m[1]), rect[2].min(m[2]), rect[3].min(m[3])];
+        }
+        if let Some(scope) = &self.kbd.modal_scope {
+            for layer in &scope.layers {
+                if let Some(host) = layer.host {
+                    if !contains(self.drawn_edges(layer.index), point) {
+                        rect = keep_point_side(rect, self.drawn_edges(host), point)?;
+                    }
+                }
+            }
+        }
+        for &(node, obstacle, _) in &hits[after..] {
+            if node != id { rect = keep_point_side(rect, self.hit_screen_rect(node, obstacle), point)?; }
+        }
+        for &(node, obstacle) in self.hit.hits_since(seq) {
+            let Some(&child) = self.tree.node_index.get(&node) else { continue };
+            if !self.tree.is_descendant(child, index) {
+                rect = keep_point_side(rect, self.hit_screen_rect(node, obstacle), point)?;
+            }
+        }
+        contains(rect, point).then(|| self.host.to_window(rect))
+    }
+}
+#[cfg(target_os = "macos")]
+fn contains([x0, y0, x1, y1]: [f32; 4], (x, y): (f32, f32)) -> bool {
+    x >= x0 && x < x1 && y >= y0 && y < y1
+}
+#[cfg(target_os = "macos")]
+fn keep_point_side(r: [f32; 4], o: [f32; 4], p: (f32, f32)) -> Option<[f32; 4]> {
+    if o[0] >= r[2] || o[2] <= r[0] || o[1] >= r[3] || o[3] <= r[1] { return Some(r); }
+    if contains(o, p) { return None; }
+    [[r[0], r[1], r[2].min(o[0]), r[3]], [r[0].max(o[2]), r[1], r[2], r[3]],
+     [r[0], r[1], r[2], r[3].min(o[1])], [r[0], r[1].max(o[3]), r[2], r[3]]]
+        .into_iter().filter(|&r| contains(r, p))
+        .max_by(|a, b| ((a[2]-a[0])*(a[3]-a[1])).total_cmp(&((b[2]-b[0])*(b[3]-b[1]))))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "feedback_tests.rs"]
+mod feedback_tests;

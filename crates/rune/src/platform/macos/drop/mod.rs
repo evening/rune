@@ -21,6 +21,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSError, NSPoint, NSString, NSURL}
 use crate::platform::macos::{has_subclass, kvo_observed};
 use crate::window::FileStep;
 mod receiver;
+mod negotiation;
 use receiver::{entered, updated, exited, prepare, perform};
 
 struct Dest {
@@ -32,8 +33,8 @@ struct Dest {
     over: bool,
     /// Active drag carries plain text only (acceptance follows `set_feedback`).
     over_text: bool,
-    /// Latest runtime `DropFeedback` acceptance for an active plain-text drag.
-    text_accepted: Option<bool>,
+    negotiation: negotiation::Negotiation,
+    files_only: bool,
 }
 
 thread_local! {
@@ -62,7 +63,7 @@ fn register(key: usize) -> DropTarget {
         next
     });
     DESTS.with(|d| {
-        d.borrow_mut().insert(key, Dest { token, steps: Vec::new(), over: false, over_text: false, text_accepted: None });
+        d.borrow_mut().insert(key, Dest { token, steps: Vec::new(), over: false, over_text: false, negotiation: Default::default(), files_only: false });
     });
     DropTarget { key, token }
 }
@@ -162,35 +163,31 @@ pub(crate) fn take(window: &winit::window::Window) -> Vec<FileStep> {
 }
 
 fn take_key(key: usize) -> Vec<FileStep> {
-    DESTS.with(|d| d.borrow_mut().get_mut(&key).map(|d| std::mem::take(&mut d.steps)).unwrap_or_default())
+    DESTS.with(|d| d.borrow_mut().get_mut(&key).map(|d| { if !d.steps.is_empty() { d.negotiation.dispatched(); } std::mem::take(&mut d.steps) }).unwrap_or_default())
 }
 
-/// Syncs the runtime's hovered `DropFeedback` for an active plain-text drag on `window`.
-pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::el::DropFeedback>) {
-    let Some(fb) = feedback else { return };
+/// Syncs the hovered destination's answer for file and text drags.
+pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::el::DropFeedback>, rect: Option<[f32; 4]>) {
     let Some(view) = crate::platform::macos::content_view(window) else { return };
     let key = Retained::as_ptr(&view) as usize;
-    let accepted = !fb.accepted_operations().is_empty();
     DESTS.with(|d| {
-        if let Some(dest) = d.borrow_mut().get_mut(&key) && dest.over_text {
-            dest.text_accepted = Some(accepted);
+        if let Some(dest) = d.borrow_mut().get_mut(&key) {
+            dest.negotiation.feedback(feedback, rect);
         }
     });
 }
 
 fn push_into(dest: &mut Dest, step: FileStep) {
     // A move replaces the move before it: the host wants only the latest position.
-    if matches!(step, FileStep::Move(_)) && matches!(dest.steps.last(), Some(FileStep::Move(_))) { dest.steps.pop(); }
+    if matches!(step, FileStep::Move(_) | FileStep::MoveWith { .. }) && matches!(dest.steps.last(), Some(FileStep::Move(_) | FileStep::MoveWith { .. })) { dest.steps.pop(); }
     match step {
         FileStep::Enter(..) | FileStep::EnterWith { .. } | FileStep::EnterFilesAndTextWith { .. } => {
             dest.over = true;
             dest.over_text = false;
-            dest.text_accepted = None;
         }
         FileStep::EnterTextWith { .. } => {
             dest.over = true;
             dest.over_text = true;
-            dest.text_accepted = None;
         }
         FileStep::Move(_) | FileStep::MoveWith { .. } => dest.over = true,
         FileStep::Drop(..)
@@ -198,9 +195,9 @@ fn push_into(dest: &mut Dest, step: FileStep) {
         | FileStep::DropTextWith { .. }
         | FileStep::DropFilesAndTextWith { .. }
         | FileStep::Leave => {
+            dest.negotiation.reset();
             dest.over = false;
             dest.over_text = false;
-            dest.text_accepted = None;
         }
     }
     dest.steps.push(step);
@@ -226,8 +223,8 @@ fn token(key: usize) -> Option<u64> {
     DESTS.with(|d| d.borrow().get(&key).map(|d| d.token))
 }
 
-fn drag_state(key: usize) -> (bool, bool, Option<bool>) {
-    DESTS.with(|d| d.borrow().get(&key).map_or((false, false, None), |d| (d.over, d.over_text, d.text_accepted)))
+fn drag_state(key: usize) -> (bool, bool) {
+    DESTS.with(|d| d.borrow().get(&key).map_or((false, false), |d| (d.over, d.over_text)))
 }
 
 fn over(key: usize) -> bool { drag_state(key).0 }
@@ -235,9 +232,9 @@ fn over(key: usize) -> bool { drag_state(key).0 }
 fn clear_over(key: usize) {
     DESTS.with(|d| {
         if let Some(dest) = d.borrow_mut().get_mut(&key) {
+            dest.negotiation.reset();
             dest.over = false;
             dest.over_text = false;
-            dest.text_accepted = None;
         }
     });
 }
@@ -283,14 +280,6 @@ fn promise_types() -> Vec<Retained<NSString>> {
         let types: Retained<NSArray<NSString>> = msg_send![class!(NSFilePromiseReceiver), readableDraggedTypes];
         types.to_vec()
     }
-}
-
-/// The operation a drag gets: copy, else what the source calls generic, else none (a Rune
-/// window's own drag-out offers nothing to the app).
-fn operation(mask: usize) -> usize {
-    const COPY: usize = 1;
-    const GENERIC: usize = 4;
-    if mask & COPY != 0 { COPY } else if mask & GENERIC != 0 { GENERIC } else { 0 }
 }
 
 /// What each item of `pb` gives a drop, in order. An item that gives nothing is left out.
